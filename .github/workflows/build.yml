@@ -1,0 +1,350 @@
+name: Build HASIL PRO APK
+
+# Works in two ways (it picks automatically):
+#   1) ZIP mode   - you upload only the project ZIP (e.g. HasilPro.zip) to the repository.
+#                   The workflow finds the ZIP, unpacks it safely, finds the Android project
+#                   inside it and builds it.
+#   2) Repo mode  - the project files themselves are in the repository (no ZIP needed).
+# Run it by pushing to main/master, or manually: Actions > Build HASIL PRO APK > Run workflow.
+#
+# IMPORTANT: GitHub only runs workflows that are stored in the repository at
+# .github/workflows/ - a workflow inside a ZIP is never executed. So this one file must be in
+# the repository once (see UPLOAD_GUIDE_BN.md).
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Optional: path of the ZIP in the repository (e.g. HasilPro.zip). Leave empty to auto-detect."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Step 1: find the project (inside an uploaded ZIP, or in the repository files), unpack it
+  # safely and hand it to the next jobs as one archive.
+  prepare:
+    name: Find project (ZIP or repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      source: ${{ steps.find.outputs.source }}
+      use_wrapper: ${{ steps.find.outputs.use_wrapper }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect ZIP, unpack safely, locate Android project
+        id: find
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, sys, zipfile
+
+          WS = os.path.realpath(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+          TMP = os.environ.get("RUNNER_TEMP") or "/tmp"
+          OUT = os.environ.get("GITHUB_OUTPUT")
+          SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
+          ZIP_INPUT = (os.environ.get("ZIP_INPUT") or "").strip()
+
+          MAX_FILES = 20000
+          MAX_TOTAL = 800 * 1024 * 1024
+          SKIP_DIRS = {".git", "__MACOSX", "build", ".gradle", ".idea", "node_modules"}
+
+
+          def log(message):
+              print(message, flush=True)
+
+
+          def fail(message):
+              print("::error::" + message, flush=True)
+              sys.exit(1)
+
+
+          def is_project(d):
+              has_settings = any(os.path.isfile(os.path.join(d, n)) for n in ("settings.gradle.kts", "settings.gradle"))
+              app = os.path.join(d, "app")
+              has_app = any(os.path.isfile(os.path.join(app, n)) for n in ("build.gradle.kts", "build.gradle"))
+              return has_settings and has_app
+
+
+          def find_roots(base):
+              roots = []
+              for dirpath, dirnames, _ in os.walk(base):
+                  dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+                  if is_project(dirpath):
+                      roots.append(dirpath)
+              roots.sort(key=lambda p: (p.count(os.sep), p))
+              return roots
+
+
+          def safe_extract(zip_file, dest):
+              # Refuses absolute paths, "..", drive letters, passwords, symlinks and zip bombs.
+              if not zipfile.is_zipfile(zip_file):
+                  raise ValueError("not a valid ZIP file")
+              real_dest = os.path.realpath(dest)
+              total = 0
+              count = 0
+              with zipfile.ZipFile(zip_file) as zf:
+                  infos = zf.infolist()
+                  if len(infos) > MAX_FILES:
+                      raise ValueError("too many files in ZIP")
+                  for info in infos:
+                      name = info.filename.replace("\\", "/")
+                      if info.flag_bits & 0x1:
+                          raise ValueError("ZIP is password protected")
+                      if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in name.split("/"):
+                          raise ValueError("unsafe path inside ZIP: " + info.filename)
+                      parts = [p for p in name.split("/") if p not in ("", ".")]
+                      if not parts or parts[0] == "__MACOSX" or parts[-1] == ".DS_Store":
+                          continue
+                      unix_mode = info.external_attr >> 16
+                      if (unix_mode & 0o170000) == 0o120000:
+                          log("skipping symbolic link: " + info.filename)
+                          continue
+                      target = os.path.realpath(os.path.join(real_dest, *parts))
+                      if target != real_dest and not target.startswith(real_dest + os.sep):
+                          raise ValueError("unsafe path inside ZIP: " + info.filename)
+                      if info.is_dir() or name.endswith("/"):
+                          os.makedirs(target, exist_ok=True)
+                          continue
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info) as src, open(target, "wb") as dst:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              total += len(chunk)
+                              if total > MAX_TOTAL:
+                                  raise ValueError("ZIP is too large once unpacked")
+                              dst.write(chunk)
+                      count += 1
+              return count
+
+
+          def commit_time(rel):
+              try:
+                  r = subprocess.run(["git", "log", "-1", "--format=%ct", "--", rel],
+                                     cwd=WS, capture_output=True, text=True)
+                  if r.returncode == 0 and r.stdout.strip():
+                      return int(r.stdout.strip())
+              except Exception:
+                  pass
+              return int(os.path.getmtime(os.path.join(WS, rel)))
+
+
+          def list_zips():
+              found = []
+              for dirpath, dirnames, filenames in os.walk(WS):
+                  dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                  for f in filenames:
+                      if f.lower().endswith(".zip"):
+                          found.append(os.path.relpath(os.path.join(dirpath, f), WS))
+              return found
+
+
+          # ---- choose candidate ZIPs ----
+          if ZIP_INPUT:
+              rel = os.path.normpath(ZIP_INPUT)
+              if os.path.isabs(rel) or rel.startswith(".."):
+                  fail("zip_path must be a path inside the repository: " + ZIP_INPUT)
+              if not os.path.isfile(os.path.join(WS, rel)):
+                  fail("zip_path not found in the repository: " + ZIP_INPUT)
+              zips = [rel]
+          else:
+              zips = sorted(list_zips(), key=lambda z: (commit_time(z), z), reverse=True)
+          log("ZIP files found (newest first): " + (", ".join(zips) if zips else "none"))
+
+          # ---- try them, newest first ----
+          root = None
+          source = None
+          errors = []
+          for i, z in enumerate(zips):
+              dest = os.path.join(TMP, "hasil-src-%d" % i)
+              shutil.rmtree(dest, ignore_errors=True)
+              os.makedirs(dest)
+              try:
+                  count = safe_extract(os.path.join(WS, z), dest)
+                  roots = find_roots(dest)
+                  if not roots:
+                      raise ValueError("no Android project (settings.gradle + app/build.gradle) inside")
+                  if len(roots) > 1 and roots[0].count(os.sep) == roots[1].count(os.sep):
+                      raise ValueError("more than one Android project at the same level inside")
+                  root = roots[0]
+                  source = "ZIP file " + z
+                  log("Unpacked %d files from %s" % (count, z))
+                  break
+              except (ValueError, zipfile.BadZipFile, OSError) as exc:
+                  errors.append(z + ": " + str(exc))
+                  log("::warning::cannot use " + z + " -> " + str(exc))
+
+          if root is None:
+              if ZIP_INPUT:
+                  fail("The ZIP you chose cannot be used: " + "; ".join(errors))
+              if is_project(WS):
+                  root = WS
+                  source = "repository files (no usable ZIP found)"
+              else:
+                  fail("No Android project found. Upload the project ZIP (e.g. HasilPro.zip) to the "
+                       "repository, or upload the project files. Problems: " + ("; ".join(errors) or "no ZIP present"))
+
+          log("Project root: " + root)
+          use_wrapper = all(os.path.isfile(os.path.join(root, p)) for p in (
+              "gradlew", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties"))
+
+          tgz = os.path.join(TMP, "project.tgz")
+          subprocess.run(["tar", "-czf", tgz, "--exclude=./.git", "-C", root, "."], check=True)
+
+          lines = ["source=" + source, "use_wrapper=" + ("true" if use_wrapper else "false")]
+          if OUT:
+              with open(OUT, "a") as f:
+                  f.write("\n".join(lines) + "\n")
+          else:
+              print("\n".join(lines))
+          if SUMMARY:
+              with open(SUMMARY, "a") as f:
+                  f.write("### Project source\n\n- " + source + "\n- Gradle Wrapper: " + str(use_wrapper) + "\n")
+          PY
+
+      - name: Hand the project to the build jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-src
+          path: ${{ runner.temp }}/project.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  # Step 2: JDK 17 + Android SDK 34, unit tests, debug APK, upload as artifact.
+  build:
+    name: Unit tests + debug APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Get the project
+        uses: actions/download-artifact@v4
+        with:
+          name: project-src
+          path: ${{ runner.temp }}/dl
+
+      - name: Unpack the project
+        run: |
+          mkdir project
+          tar -xzf "$RUNNER_TEMP/dl/project.tgz" -C project
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK 34
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      # Uses the project's own Gradle Wrapper (Gradle 8.7) when present, otherwise Gradle 8.7.
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: ${{ needs.prepare.outputs.use_wrapper == 'true' && 'wrapper' || '8.7' }}
+
+      # Tests run first. If any test or the compilation fails, the job stops here (red X)
+      # and no APK is produced.
+      - name: Run unit tests and build debug APK
+        working-directory: project
+        env:
+          USE_WRAPPER: ${{ needs.prepare.outputs.use_wrapper }}
+        run: |
+          if [ "$USE_WRAPPER" = "true" ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          else
+            gradle --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          fi
+
+      - name: Show APK output
+        working-directory: project
+        run: |
+          ls -la app/build/outputs/apk/debug/
+          test -f app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HASIL-PRO-APK
+          path: project/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: project/app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
+
+  # Verifies the database (serial numbers, migration from the old version, tips, duty) on a real
+  # Android emulator. It does not block the APK above, but a red result here means a data problem.
+  database-tests:
+    name: Database tests (emulator)
+    needs: prepare
+    if: needs.prepare.outputs.use_wrapper == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - name: Get the project
+        uses: actions/download-artifact@v4
+        with:
+          name: project-src
+          path: ${{ runner.temp }}/dl
+
+      - name: Unpack the project
+        run: |
+          mkdir project
+          tar -xzf "$RUNNER_TEMP/dl/project.tgz" -C project
+          chmod +x project/gradlew
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run instrumented database tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          working-directory: project
+          script: ./gradlew --no-daemon connectedDebugAndroidTest
+
+      - name: Upload instrumented test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-test-report
+          path: project/app/build/reports/androidTests
+          if-no-files-found: ignore
